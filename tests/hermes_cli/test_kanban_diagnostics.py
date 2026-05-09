@@ -243,6 +243,68 @@ def test_stuck_in_blocked_silent_when_not_blocked():
     assert kd.compute_task_diagnostics(task, events, [], now=9999999) == []
 
 
+def test_running_stale_claim_fires_when_claim_expired():
+    now = int(time.time())
+    task = _task(
+        status="running",
+        started_at=now - 600,
+        claim_expires=now - 10,
+        last_heartbeat_at=now - 500,
+    )
+    diags = kd.compute_task_diagnostics(task, [], [], now=now)
+    assert len(diags) == 1
+    assert diags[0].kind == "stale_running_claim"
+    assert diags[0].severity == "error"
+
+
+def test_durable_board_policy_fields_fire_when_missing(monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "project-factory")
+    task = _task(
+        status="ready",
+        created_by="producer",
+        body="Task type: implementation\nAcceptance criteria:\n- do it",
+        max_runtime_seconds=None,
+        max_retries=None,
+        idempotency_key=None,
+        created_at=100,
+    )
+    diags = kd.compute_task_diagnostics(task, [], [], now=200)
+    kinds = {d.kind for d in diags}
+    assert "missing_max_runtime" in kinds
+    assert "missing_max_retries" in kinds
+    assert "automation_missing_idempotency_key" in kinds
+    assert "missing_structured_metadata_contract" in kinds
+
+
+def test_durable_board_policy_fields_silent_when_present(monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "project-factory")
+    task = _task(
+        status="ready",
+        created_by="producer",
+        body="Structured metadata required: changed_files, verification",
+        max_runtime_seconds=3600,
+        max_retries=2,
+        idempotency_key="project:x:y:z",
+    )
+    assert kd.compute_task_diagnostics(task, [], []) == []
+
+
+def test_default_board_policy_fields_do_not_fire(monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "default")
+    task = _task(status="ready", created_by="producer")
+    assert kd.compute_task_diagnostics(task, [], []) == []
+
+
+def test_retry_policy_prose_without_field_fires():
+    task = _task(
+        status="ready",
+        body="Max retries policy: 1 for write-control tasks",
+        max_retries=None,
+    )
+    diags = kd.compute_task_diagnostics(task, [], [])
+    assert any(d.kind == "retry_policy_prose_without_field" for d in diags)
+
+
 def test_repeated_crashes_surfaces_actual_error_in_title():
     """The title should lead with the actual error text so operators
     see WHAT broke (e.g. rate-limit, auth, OOM) without opening logs.

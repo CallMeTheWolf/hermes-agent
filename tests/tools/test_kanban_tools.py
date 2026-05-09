@@ -393,6 +393,43 @@ def test_create_accepts_skills_list(worker_env):
     assert task.skills == ["translation", "github-code-review"]
 
 
+def test_create_accepts_max_retries(worker_env):
+    """Worker-created child cards can pass the real max_retries field."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    out = kt._handle_create({
+        "title": "bounded-child",
+        "assignee": "qa",
+        "max_runtime_seconds": 1800,
+        "max_retries": 2,
+        "idempotency_key": "test:bounded-child",
+        "skills": ["github-code-review"],
+    })
+    d = json.loads(out)
+    assert d["ok"] is True
+    with kb.connect() as conn:
+        task = kb.get_task(conn, d["task_id"])
+    assert task.max_runtime_seconds == 1800
+    assert task.max_retries == 2
+    assert task.idempotency_key == "test:bounded-child"
+    assert task.skills == ["github-code-review"]
+
+
+def test_create_rejects_bad_max_retries(worker_env):
+    from tools import kanban_tools as kt
+    out = kt._handle_create({"title": "t", "assignee": "a", "max_retries": 0})
+    assert json.loads(out).get("error")
+
+
+def test_create_schema_exposes_v013_policy_fields():
+    from tools.kanban_tools import KANBAN_CREATE_SCHEMA
+    props = KANBAN_CREATE_SCHEMA["parameters"]["properties"]
+    assert "max_runtime_seconds" in props
+    assert "max_retries" in props
+    assert "idempotency_key" in props
+    assert "skills" in props
+
+
 def test_create_accepts_skills_string(worker_env):
     """Convenience: a single skill name as string is coerced to [name]."""
     from tools import kanban_tools as kt

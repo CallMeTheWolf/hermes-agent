@@ -419,6 +419,7 @@ def _handle_create(args: dict, **kw) -> str:
     triage = bool(args.get("triage"))
     idempotency_key = args.get("idempotency_key")
     max_runtime_seconds = args.get("max_runtime_seconds")
+    max_retries = args.get("max_retries")
     skills = args.get("skills")
     if isinstance(skills, str):
         # Accept a single skill name as a string for convenience.
@@ -433,6 +434,13 @@ def _handle_create(args: dict, **kw) -> str:
         return tool_error(
             f"parents must be a list of task ids, got {type(parents).__name__}"
         )
+    if max_retries is not None:
+        try:
+            max_retries = int(max_retries)
+        except (TypeError, ValueError):
+            return tool_error("max_retries must be an integer >= 1")
+        if max_retries < 1:
+            return tool_error("max_retries must be >= 1; use 1 to block on the first failure")
     try:
         kb, conn = _connect()
         try:
@@ -453,6 +461,7 @@ def _handle_create(args: dict, **kw) -> str:
                     if max_runtime_seconds is not None else None
                 ),
                 skills=skills,
+                max_retries=max_retries,
                 created_by=os.environ.get("HERMES_PROFILE") or "worker",
             )
             new_task = kb.get_task(conn, new_tid)
@@ -766,7 +775,18 @@ KANBAN_CREATE_SCHEMA = {
                 "description": (
                     "Per-task runtime cap. When exceeded, the "
                     "dispatcher SIGTERMs the worker and re-queues the "
-                    "task with outcome='timed_out'."
+                    "task with outcome='timed_out'. Durable production "
+                    "boards should set this on substantial child tasks."
+                ),
+            },
+            "max_retries": {
+                "type": "integer",
+                "description": (
+                    "Per-task consecutive-failure circuit breaker. "
+                    "Use 1 to block on the first failure, 2 for one "
+                    "retry, 3 for two retries. Durable production boards "
+                    "should pass an actual value instead of only writing "
+                    "retry policy prose in the body."
                 ),
             },
             "skills": {

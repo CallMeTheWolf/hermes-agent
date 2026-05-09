@@ -32,6 +32,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Optional
 import json
+import os
+import re
 import time
 
 
@@ -217,6 +219,51 @@ def _generic_recovery_actions(task: Any, *, running: bool) -> list[DiagnosticAct
         payload={"reclaim_first": running},
     ))
     return out
+
+
+def _board_slug(cfg: dict) -> str:
+    return str(cfg.get("board_slug") or os.environ.get("HERMES_KANBAN_BOARD") or "default")
+
+
+def _durable_boards(cfg: dict) -> set[str]:
+    configured = cfg.get("durable_boards")
+    if configured:
+        return {str(b).strip() for b in configured if str(b).strip()}
+    return {"project-factory", "obsidian-librarian", "sensitive-vault"}
+
+
+def _is_durable_board(cfg: dict) -> bool:
+    return _board_slug(cfg) in _durable_boards(cfg)
+
+
+def _active_for_policy(task: Any) -> bool:
+    return (_task_field(task, "status") or "") in {"triage", "todo", "ready", "running", "blocked"}
+
+
+def _body_text(task: Any) -> str:
+    return str(_task_field(task, "body", "") or "")
+
+
+def _is_policy_exempt(task: Any) -> bool:
+    body = _body_text(task).lower()
+    return bool(re.search(r"\b(max[- ]?runtime|max[- ]?retries|v0\.13|policy)\b[^\n]{0,80}\bexempt\b", body))
+
+
+def _created_by_automation(task: Any) -> bool:
+    created_by = str(_task_field(task, "created_by", "") or "").strip().lower()
+    if not created_by:
+        return False
+    humanish = {"user", "human", "ross", "alfred-manual", "main-agent-manual"}
+    return created_by not in humanish
+
+
+def _mentions_max_retries_policy(task: Any) -> bool:
+    return bool(re.search(r"max[- ]?retries\s+policy", _body_text(task), flags=re.I))
+
+
+def _names_structured_metadata(task: Any) -> bool:
+    body = _body_text(task)
+    return bool(re.search(r"(structured|expected)\s+(completion\s+)?(handoff\s+)?metadata|required metadata", body, flags=re.I))
 
 
 # ---------------------------------------------------------------------------
@@ -570,6 +617,143 @@ def _rule_stuck_in_blocked(task, events, runs, now, cfg) -> list[Diagnostic]:
     )]
 
 
+def _rule_running_stale(task, events, runs, now, cfg) -> list[Diagnostic]:
+    """Running task whose claim expired or whose runtime is suspiciously long."""
+    if _task_field(task, "status") != "running":
+        return []
+    task_id = _task_field(task, "id")
+    claim_expires = int(_task_field(task, "claim_expires", 0) or 0)
+    started_at = int(_task_field(task, "started_at", 0) or 0)
+    last_heartbeat = int(_task_field(task, "last_heartbeat_at", 0) or 0)
+    heartbeat_age = (now - last_heartbeat) if last_heartbeat else None
+    running_age = (now - started_at) if started_at else None
+    actions = []
+    if task_id:
+        actions.append(DiagnosticAction(
+            kind="cli_hint",
+            label=f"Inspect before recovery: hermes kanban show {task_id} && hermes kanban runs {task_id} && hermes kanban log {task_id}",
+            payload={"command": f"hermes kanban show {task_id} && hermes kanban runs {task_id} && hermes kanban log {task_id}"},
+            suggested=True,
+        ))
+    actions.extend(_generic_recovery_actions(task, running=True))
+    if claim_expires and claim_expires < now:
+        return [Diagnostic(
+            kind="stale_running_claim",
+            severity="error",
+            title="Running task has an expired claim",
+            detail="The task is still marked running but its claim TTL has expired. Inspect show/runs/log before reclaiming or reassigning.",
+            actions=actions,
+            first_seen_at=claim_expires,
+            last_seen_at=now,
+            count=1,
+            data={"claim_expires": claim_expires, "expired_seconds": now - claim_expires},
+        )]
+    hours = float(cfg.get("running_stale_hours", 2))
+    if running_age is not None and running_age >= hours * 3600:
+        return [Diagnostic(
+            kind="stale_running_task",
+            severity="warning",
+            title=f"Task has been running for {int(running_age // 60)}m",
+            detail="Long-running tasks should either heartbeat with useful progress or be decomposed/recovered after show/runs/log inspection.",
+            actions=actions,
+            first_seen_at=started_at,
+            last_seen_at=now,
+            count=1,
+            data={"running_seconds": running_age, "heartbeat_age_seconds": heartbeat_age},
+        )]
+    return []
+
+
+def _policy_action(task: Any) -> list[DiagnosticAction]:
+    task_id = _task_field(task, "id")
+    if not task_id:
+        return []
+    return [DiagnosticAction(
+        kind="cli_hint",
+        label=f"Backfill policy: hermes kanban set-policy {task_id} --max-runtime <duration> --max-retries <N>",
+        payload={"command": f"hermes kanban set-policy {task_id} --max-runtime <duration> --max-retries <N>"},
+        suggested=True,
+    )]
+
+
+def _rule_missing_v013_policy_fields(task, events, runs, now, cfg) -> list[Diagnostic]:
+    """Durable boards should not carry active assigned cards without real v0.13 fields."""
+    if not _is_durable_board(cfg) or not _active_for_policy(task) or _is_policy_exempt(task):
+        return []
+    out: list[Diagnostic] = []
+    task_id = _task_field(task, "id")
+    board = _board_slug(cfg)
+    if _task_field(task, "max_runtime_seconds", None) is None:
+        out.append(Diagnostic(
+            kind="missing_max_runtime",
+            severity="warning",
+            title="Active durable-board task lacks max_runtime_seconds",
+            detail=f"{board} active cards should pass --max-runtime so worker runs are bounded.",
+            actions=_policy_action(task),
+            first_seen_at=int(_task_field(task, "created_at", now) or now),
+            last_seen_at=now,
+            count=1,
+            data={"board": board, "task_id": task_id},
+        ))
+    if _task_field(task, "max_retries", None) is None:
+        out.append(Diagnostic(
+            kind="missing_max_retries",
+            severity="warning",
+            title="Active durable-board task lacks actual max_retries",
+            detail=f"{board} active cards should pass --max-retries; body prose does not set the retry circuit breaker.",
+            actions=_policy_action(task),
+            first_seen_at=int(_task_field(task, "created_at", now) or now),
+            last_seen_at=now,
+            count=1,
+            data={"board": board, "task_id": task_id},
+        ))
+    if _created_by_automation(task) and not _task_field(task, "idempotency_key", None):
+        out.append(Diagnostic(
+            kind="automation_missing_idempotency_key",
+            severity="warning",
+            title="Automation-created task lacks idempotency_key",
+            detail="Tasks created by workers, cron, watchdogs, or supervisors should pass --idempotency-key so retries do not duplicate the graph.",
+            actions=_policy_action(task),
+            first_seen_at=int(_task_field(task, "created_at", now) or now),
+            last_seen_at=now,
+            count=1,
+            data={"created_by": _task_field(task, "created_by", None), "board": board},
+        ))
+    if not _names_structured_metadata(task):
+        out.append(Diagnostic(
+            kind="missing_structured_metadata_contract",
+            severity="warning",
+            title="Task body does not name structured completion metadata",
+            detail="Durable-board task bodies should name required metadata fields so downstream workers do not parse prose.",
+            actions=[],
+            first_seen_at=int(_task_field(task, "created_at", now) or now),
+            last_seen_at=now,
+            count=1,
+            data={"board": board},
+        ))
+    return out
+
+
+def _rule_body_retry_policy_without_field(task, events, runs, now, cfg) -> list[Diagnostic]:
+    if not _active_for_policy(task):
+        return []
+    if _task_field(task, "max_retries", None) is not None:
+        return []
+    if not _mentions_max_retries_policy(task):
+        return []
+    return [Diagnostic(
+        kind="retry_policy_prose_without_field",
+        severity="error",
+        title="Body mentions max-retries policy but actual max_retries is null",
+        detail="This card documents a retry policy in prose, but the task row does not set max_retries. Pass --max-retries or backfill with set-policy.",
+        actions=_policy_action(task),
+        first_seen_at=int(_task_field(task, "created_at", now) or now),
+        last_seen_at=now,
+        count=1,
+        data={"task_id": _task_field(task, "id", None)},
+    )]
+
+
 # Registry — order matters: rules higher on the list render first when
 # severity ties. Add new rules here.
 _RULES: list[RuleFn] = [
@@ -578,6 +762,9 @@ _RULES: list[RuleFn] = [
     _rule_repeated_failures,
     _rule_repeated_crashes,
     _rule_stuck_in_blocked,
+    _rule_running_stale,
+    _rule_body_retry_policy_without_field,
+    _rule_missing_v013_policy_fields,
 ]
 
 
@@ -589,6 +776,13 @@ DIAGNOSTIC_KINDS = (
     "repeated_failures",
     "repeated_crashes",
     "stuck_in_blocked",
+    "stale_running_claim",
+    "stale_running_task",
+    "retry_policy_prose_without_field",
+    "missing_max_runtime",
+    "missing_max_retries",
+    "automation_missing_idempotency_key",
+    "missing_structured_metadata_contract",
 )
 
 
@@ -598,6 +792,8 @@ DEFAULT_CONFIG = {
     "spawn_failure_threshold": 3,
     "crash_threshold": 2,
     "blocked_stale_hours": 24,
+    "running_stale_hours": 2,
+    "durable_boards": ["project-factory", "obsidian-librarian", "sensitive-vault"],
 }
 
 

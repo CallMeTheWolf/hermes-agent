@@ -69,6 +69,8 @@ def _task_to_dict(t: kb.Task) -> dict[str, Any]:
         "started_at": t.started_at,
         "completed_at": t.completed_at,
         "result": t.result,
+        "idempotency_key": t.idempotency_key,
+        "max_runtime_seconds": t.max_runtime_seconds,
         "skills": list(t.skills) if t.skills else [],
         "max_retries": t.max_retries,
     }
@@ -295,6 +297,22 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
                                "kanban.failure_limit config "
                                f"(default {kb.DEFAULT_FAILURE_LIMIT}).")
     p_create.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    # --- set-policy ---
+    p_set_policy = sub.add_parser(
+        "set-policy",
+        help="Backfill v0.13 task policy fields on an existing task",
+    )
+    p_set_policy.add_argument("task_id")
+    p_set_policy.add_argument("--max-runtime", default=None,
+                              help="Set per-task runtime cap (300, 30m, 2h, etc.)")
+    p_set_policy.add_argument("--max-retries", type=int, default=None,
+                              help="Set per-task consecutive-failure limit (>=1)")
+    p_set_policy.add_argument("--idempotency-key", default=None,
+                              help="Set retry-safe deduplication key")
+    p_set_policy.add_argument("--skill", action="append", default=None, dest="skills",
+                              help="Replace task-level skill list (repeatable)")
+    p_set_policy.add_argument("--json", action="store_true", help="Emit JSON output")
 
     # --- list ---
     p_list = sub.add_parser("list", aliases=["ls"], help="List tasks")
@@ -690,6 +708,7 @@ def kanban_command(args: argparse.Namespace) -> int:
     handlers = {
         "init":     _cmd_init,
         "create":   _cmd_create,
+        "set-policy": _cmd_set_policy,
         "list":     _cmd_list,
         "ls":       _cmd_list,
         "show":     _cmd_show,
@@ -1075,6 +1094,84 @@ def _cmd_create(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_set_policy(args: argparse.Namespace) -> int:
+    updates: list[str] = []
+    params: list[Any] = []
+    if getattr(args, "max_runtime", None) is not None:
+        try:
+            max_runtime = _parse_duration(args.max_runtime)
+        except ValueError as exc:
+            print(f"kanban: --max-runtime: {exc}", file=sys.stderr)
+            return 2
+        updates.append("max_runtime_seconds = ?")
+        params.append(max_runtime)
+    if getattr(args, "max_retries", None) is not None:
+        if args.max_retries < 1:
+            print(
+                f"kanban: --max-retries must be >= 1 (got {args.max_retries}); "
+                "use 1 to trip on the first failure.",
+                file=sys.stderr,
+            )
+            return 2
+        updates.append("max_retries = ?")
+        params.append(args.max_retries)
+    if getattr(args, "idempotency_key", None) is not None:
+        updates.append("idempotency_key = ?")
+        params.append(args.idempotency_key)
+    if getattr(args, "skills", None) is not None:
+        updates.append("skills = ?")
+        params.append(json.dumps(args.skills))
+    if not updates:
+        print(
+            "kanban: set-policy needs at least one of --max-runtime, "
+            "--max-retries, --idempotency-key, or --skill",
+            file=sys.stderr,
+        )
+        return 2
+    with kb.connect() as conn:
+        before = kb.get_task(conn, args.task_id)
+        if not before:
+            print(f"no such task: {args.task_id}", file=sys.stderr)
+            return 1
+        with kb.write_txn(conn):
+            cur = conn.execute(
+                f"UPDATE tasks SET {', '.join(updates)} WHERE id = ?",
+                tuple(params + [args.task_id]),
+            )
+            if cur.rowcount != 1:
+                print(f"no such task: {args.task_id}", file=sys.stderr)
+                return 1
+            kb._append_event(
+                conn,
+                args.task_id,
+                "policy_updated",
+                {
+                    "max_runtime_seconds": _parse_duration(args.max_runtime)
+                    if getattr(args, "max_runtime", None) is not None else before.max_runtime_seconds,
+                    "max_retries": args.max_retries
+                    if getattr(args, "max_retries", None) is not None else before.max_retries,
+                    "idempotency_key": args.idempotency_key
+                    if getattr(args, "idempotency_key", None) is not None else before.idempotency_key,
+                    "skills": args.skills
+                    if getattr(args, "skills", None) is not None else before.skills,
+                },
+            )
+        task = kb.get_task(conn, args.task_id)
+    if getattr(args, "json", False):
+        print(json.dumps(_task_to_dict(task), indent=2, ensure_ascii=False))
+    else:
+        print(f"Updated policy for {args.task_id}")
+        if task.max_runtime_seconds is not None:
+            print(f"  max-runtime: {task.max_runtime_seconds}s")
+        if task.max_retries is not None:
+            print(f"  max-retries: {task.max_retries}")
+        if task.idempotency_key:
+            print(f"  idempotency-key: {task.idempotency_key}")
+        if task.skills:
+            print(f"  skills: {', '.join(task.skills)}")
+    return 0
+
+
 def _cmd_list(args: argparse.Namespace) -> int:
     assignee = args.assignee
     if args.mine and not assignee:
@@ -1181,6 +1278,10 @@ def _cmd_show(args: argparse.Namespace) -> int:
           (f" @ {task.workspace_path}" if task.workspace_path else ""))
     if task.skills:
         print(f"  skills:    {', '.join(task.skills)}")
+    if task.idempotency_key:
+        print(f"  idempotency-key: {task.idempotency_key}")
+    if task.max_runtime_seconds is not None:
+        print(f"  max-runtime: {task.max_runtime_seconds}s (task)")
     # Effective retry threshold. Show the per-task override if set,
     # otherwise the dispatcher's resolved value from config (or the
     # default if config doesn't set it either). Helps operators see

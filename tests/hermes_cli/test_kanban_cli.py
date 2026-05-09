@@ -112,11 +112,29 @@ def test_run_slash_block_unblock_cycle(kanban_home):
 
 
 def test_run_slash_json_output(kanban_home):
-    out = kc.run_slash("create 'jsontask' --assignee alice --json")
+    out = kc.run_slash("create 'jsontask' --assignee alice --max-runtime 30m --max-retries 2 --idempotency-key test:json --json")
     payload = json.loads(out)
     assert payload["title"] == "jsontask"
     assert payload["assignee"] == "alice"
     assert payload["status"] == "ready"
+    assert payload["max_runtime_seconds"] == 1800
+    assert payload["max_retries"] == 2
+    assert payload["idempotency_key"] == "test:json"
+
+
+def test_run_slash_set_policy_backfills_v013_fields(kanban_home):
+    out = kc.run_slash("create 'needs policy' --assignee alice")
+    import re
+    tid = re.search(r"(t_[a-f0-9]+)", out).group(1)
+    updated = kc.run_slash(
+        f"set-policy {tid} --max-runtime 45m --max-retries 1 "
+        "--idempotency-key test:set-policy --skill github-code-review --json"
+    )
+    payload = json.loads(updated)
+    assert payload["max_runtime_seconds"] == 2700
+    assert payload["max_retries"] == 1
+    assert payload["idempotency_key"] == "test:set-policy"
+    assert payload["skills"] == ["github-code-review"]
 
 
 def test_run_slash_dispatch_dry_run_counts(kanban_home):
